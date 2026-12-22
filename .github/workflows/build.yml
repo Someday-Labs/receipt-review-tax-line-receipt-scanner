@@ -1,0 +1,233 @@
+# Builder (Path B2): Claude Code headless in Actions, billed to the build API key.
+#
+# Guarantees enforced here, in code:
+#   - The job that runs Claude has a read-only GitHub token. It cannot push.
+#   - Limits (model, turns, budget, tools, network) come from .github/build-policy.json on the default branch.
+#   - Claude's Bash commands run in Claude Code's sandbox: the API key is removed from their environment,
+#     they write only the repo, a temp folder and the npm cache, and reach only the policy's domains.
+#     The job fails before Claude starts if the sandbox can't run.
+#   - A separate job with no model and no API key checks the diff size, scans it for secrets with a
+#     pinned gitleaks, and only then commits and pushes to build/<build_id>. The orchestrator opens
+#     the PR with its GitHub App, so PR checks run.
+#   - The patch artifact lives about a minute: publish deletes it as soon as it has it.
+#
+# Triggered by the orchestrator via workflow_dispatch. The run-name carries build_id so the
+# orchestrator can find the run it started.
+
+name: build
+run-name: "build ${{ inputs.build_id }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: "Orchestrator build id (idempotency key)"
+        required: true
+        type: string
+      task_path:
+        description: "Path to the task spec in the repo"
+        required: false
+        default: "TASK.md"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      model: ${{ steps.read.outputs.model }}
+      max_turns: ${{ steps.read.outputs.max_turns }}
+      timeout_minutes: ${{ steps.read.outputs.timeout_minutes }}
+      max_budget_usd: ${{ steps.read.outputs.max_budget_usd }}
+      max_diff_lines: ${{ steps.read.outputs.max_diff_lines }}
+      allowed_tools: ${{ steps.read.outputs.allowed_tools }}
+      disallowed_tools: ${{ steps.read.outputs.disallowed_tools }}
+      sandbox_settings: ${{ steps.read.outputs.sandbox_settings }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: |
+            .github/build-policy.json
+            .github/sandbox-settings.jq
+          sparse-checkout-cone-mode: false
+      - id: read
+        run: |
+          set -euo pipefail
+          p=.github/build-policy.json
+          # Fails the job on a domain that isn't a plain host name, such as "*".
+          sandbox=$(jq -c -f .github/sandbox-settings.jq $p)
+          {
+            echo "model=$(jq -r .model $p)"
+            echo "max_turns=$(jq -r .maxTurns $p)"
+            echo "timeout_minutes=$(jq -r .timeoutMinutes $p)"
+            echo "max_budget_usd=$(jq -r .maxBudgetUsd $p)"
+            echo "max_diff_lines=$(jq -r .maxDiffLines $p)"
+            echo "allowed_tools=$(jq -r '.allowedTools | join(",")' $p)"
+            echo "disallowed_tools=$(jq -r '.disallowedTools | join(",")' $p)"
+            echo "sandbox_settings=$sandbox"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: policy
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ fromJSON(needs.policy.outputs.timeout_minutes) }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check task file exists
+        run: test -f "${{ inputs.task_path }}" || { echo "::error::${{ inputs.task_path }} not found"; exit 1; }
+
+      - name: Set up the Bash sandbox
+        # Claude Code's Linux sandbox needs bubblewrap and socat. Ubuntu's stock bwrap-userns-restrict
+        # AppArmor profile strips bwrap's children of the capabilities the sandbox's seccomp helper needs
+        # (anthropics/claude-code#43454), so it is swapped for the profile from the sandbox docs. The runner
+        # is a throwaway VM the job already controls with sudo. ~/.npm is the npm cache the sandbox may write.
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends bubblewrap socat > /dev/null
+          printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' 'profile bwrap /usr/bin/bwrap flags=(unconfined) {' '  userns,' '}' \
+            | sudo tee /etc/apparmor.d/bwrap > /dev/null
+          sudo apparmor_parser -Q /etc/apparmor.d/bwrap
+          if [ -f /etc/apparmor.d/bwrap-userns-restrict ]; then
+            sudo apparmor_parser -R < /etc/apparmor.d/bwrap-userns-restrict || true
+          fi
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap
+          label=$(bwrap --ro-bind / / --dev /dev --proc /proc --unshare-user cat /proc/self/attr/current)
+          echo "bwrap children run as: $label"
+          case "$label" in "bwrap (unconfined)"*) ;; *) echo "::error::The Bash sandbox can't start ($label)"; exit 1 ;; esac
+          mkdir -p ~/.npm
+
+      - name: Run Claude Code
+        id: claude
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_BUILD_KEY }}
+          github_token: ${{ github.token }}
+          # The orchestrator's GitHub App dispatches every build; the action refuses bot actors unless listed.
+          allowed_bots: someday-github-app
+          prompt: |
+            Implement the task described in ${{ inputs.task_path }}. Follow CLAUDE.md.
+            Work only inside this repository. Do not commit or push; leave your changes in the working tree.
+            Before finishing, update README.md so its "What works", "What's faked" and "Next steps" sections are accurate.
+          claude_args: >-
+            --model ${{ needs.policy.outputs.model }}
+            --max-turns ${{ needs.policy.outputs.max_turns }}
+            --max-budget-usd ${{ needs.policy.outputs.max_budget_usd }}
+            --allowedTools "${{ needs.policy.outputs.allowed_tools }}"
+            --disallowedTools "${{ needs.policy.outputs.disallowed_tools }}"
+            --settings '${{ needs.policy.outputs.sandbox_settings }}'
+
+      - name: Package changes and result
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p out/patch out/result
+          git add -A
+          git diff --cached --binary > out/patch/change.patch
+          f="${{ steps.claude.outputs.execution_file }}"
+          if [ -n "$f" ] && [ -f "$f" ]; then
+            jq '[.[] | select(.type == "result")] | last
+                | {subtype, is_error, num_turns, total_cost_usd, duration_ms}' "$f" > out/result/result.json || echo '{}' > out/result/result.json
+          else
+            echo '{}' > out/result/result.json
+          fi
+          jq --arg c "${{ steps.claude.outputs.conclusion }}" '. + {conclusion: $c}' out/result/result.json > out/r.tmp && mv out/r.tmp out/result/result.json
+          cat out/result/result.json
+
+      # Counts and cost only. The orchestrator reads it for the ledger.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-${{ inputs.build_id }}-result
+          path: out/result/
+          retention-days: 1
+
+      # Not yet scanned: publish deletes it as soon as it has downloaded it.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-${{ inputs.build_id }}-patch
+          path: out/patch/
+          retention-days: 1
+
+  publish:
+    needs: [policy, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: write
+    env:
+      GITLEAKS_VERSION: "8.30.1"
+      # gitleaks_8.30.1_linux_x64.tar.gz, from the release's checksums file (read 2026-12-18).
+      GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: build-${{ inputs.build_id }}-patch
+          path: /tmp/build
+
+      - name: Delete the patch artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          name="build-${{ inputs.build_id }}-patch"
+          for id in $(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" --jq ".artifacts[] | select(.name == \"$name\") | .id"); do
+            gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id"
+            echo "Deleted artifact $id"
+          done
+
+      - name: Install gitleaks (pinned, checksum checked)
+        run: |
+          set -euo pipefail
+          cd /tmp
+          tar="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfLO "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$tar"
+          echo "${GITLEAKS_SHA256}  $tar" | sha256sum -c -
+          mkdir -p /tmp/gl/noignore
+          tar -xzf "$tar" -C /tmp/gl gitleaks
+          printf '[extend]\nuseDefault = true\n' > /tmp/gl/config.toml
+
+      - name: Apply patch and enforce diff size
+        run: |
+          set -euo pipefail
+          if [ ! -s /tmp/build/change.patch ]; then echo "::error::Build produced no changes"; exit 1; fi
+          git apply --index /tmp/build/change.patch
+          lines=$(git diff --cached --numstat | awk '{a+=$1; d+=$2} END {print a+d+0}')
+          max=${{ needs.policy.outputs.max_diff_lines }}
+          echo "Diff lines: $lines (max $max)"
+          if [ "$lines" -gt "$max" ]; then echo "::error::Diff too large ($lines > $max)"; exit 1; fi
+
+      - name: Scan for secrets before anything is pushed
+        # Config and ignore path come from this workflow, never from the patch: a .gitleaks.toml,
+        # .gitleaksignore or "gitleaks:allow" comment added by the build is ignored.
+        run: |
+          set -euo pipefail
+          unset GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML
+          opts="--config /tmp/gl/config.toml --gitleaks-ignore-path /tmp/gl/noignore --ignore-gitleaks-allow --max-decode-depth 2 --redact --no-banner"
+          /tmp/gl/gitleaks dir /tmp/build/change.patch $opts
+          /tmp/gl/gitleaks dir . $opts
+
+      - name: Commit and push branch
+        run: |
+          set -euo pipefail
+          branch="build/${{ inputs.build_id }}"
+          git config user.name "someday-builder"
+          git config user.email "builder@users.noreply.github.com"
+          git checkout -b "$branch"
+          git commit -m "Build ${{ inputs.build_id }}"
+          git push origin "$branch"
